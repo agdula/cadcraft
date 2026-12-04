@@ -1,7 +1,8 @@
 use super::common::T;
 use super::dimassoc::dimassoc;
 use super::document::sortents_table;
-use super::{Drawing, EntityKind, Group, Handle, HashMap, MLeaderStyle, PageSetup, Rx, Tag, Vec2};
+use super::{Drawing, EntityKind, Group, Handle, HashMap, MLeaderStyle, PageSetup, Rx, Tag, Ucs, Vec2, Vec3};
+use crate::dxf_ext::ByName;
 
 /// Non-graphical objects applied once every entity is placed.
 #[derive(Default)]
@@ -26,6 +27,8 @@ pub(super) struct Objects {
     groups: Vec<(String, Vec<Tag>)>,
     /// Saved paper-space views of layouts: (layout name, view).
     layout_views: Vec<(String, (Vec2, f64))>,
+    /// Layouts' current UCSs: (layout name, origin, X axis, Y axis, named UCS record handle).
+    layout_ucss: Vec<(String, Vec3, Vec3, Vec3, Option<String>)>,
     /// SORTENTSTABLE objects: (owning block record handle, entity handle → sort handle).
     pub(super) sortents: Vec<(String, HashMap<Handle, u64>)>,
     /// WIPEOUTVARIABLES: the drawing's WIPEOUTFRAME (0 = frames hidden, 1 = shown).
@@ -80,10 +83,17 @@ impl Objects {
                     self.sortents.push(t);
                 }
             }
-            "LAYOUT" if self.layout_views.len() < MAX_OBJECTS => {
+            "LAYOUT" if self.layout_views.len() < MAX_OBJECTS && self.layout_ucss.len() < MAX_OBJECTS => {
                 let start = tags.iter().position(|x| x.code == 100 && x.str() == "AcDbLayout").unwrap_or(0);
-                if let (Some(name), Some(view)) = (T(tags.get(start..).unwrap_or(&[])).s(1), layout_view(tags)) {
+                let own = T(tags.get(start..).unwrap_or(&[]));
+                if let (Some(name), Some(view)) = (own.s(1), layout_view(tags)) {
                     self.layout_views.push((name, view));
+                }
+                // Its current UCS (groups 13, 16, 17; 345 when it is a named UCS).
+                if let Some(name) = own.s(1)
+                    && [13, 16, 17].iter().all(|c| own.f(*c).is_some())
+                {
+                    self.layout_ucss.push((name, own.p(13), own.p(16), own.p(17), own.s(345)));
                 }
             }
             _ => {}
@@ -163,15 +173,59 @@ impl Objects {
         Some(text)
     }
 
+    /// Model space's UCS name ($UCSNAME, or CADCraft's copy when the file lost it, as through
+    /// DWG): kept only while the current UCS is still exactly that named UCS, else unnamed.
+    fn apply_ucs_name(&self, d: &mut Drawing) {
+        let header_name = d.header.str("UCSNAME", "").trim().to_string();
+        let name = if header_name.is_empty() {
+            self.xrecord_text(crate::dxf_ext::UCS_NAME_KEY).map(|n| n.trim().to_string()).unwrap_or_default()
+        } else {
+            header_name.clone()
+        };
+        let frame = (d.header.point("UCSORG"), d.header.point("UCSXDIR"), d.header.point("UCSYDIR"));
+        let named = match frame {
+            (Some(o), Some(x), Some(y)) => crate::dxf_ext::named_ucs(&d.ucss, &name, o, x, y).map(|u| u.name.clone()),
+            _ => None,
+        };
+        match named {
+            Some(n) => d.header.set_str("UCSNAME", &n),
+            None if !header_name.is_empty() => d.header.set_str("UCSNAME", ""),
+            None => {}
+        }
+    }
+
+    /// Layouts' UCSs: the World UCS, unusable axes or no such layout leave it unset.
+    fn apply_layout_ucss(&self, d: &mut Drawing, rx: &Rx) {
+        let layout_at = super::document::layout_positions(d);
+        let ucs_names = crate::dxf_ext::UcsNames::new(&d.ucss);
+        for (name, origin, x, y, named) in &self.layout_ucss {
+            let usable = origin.is_finite() && crate::dxf_ext::usable_axes(*x, *y);
+            // The named UCS group 345 points at, only while the layout's frame is still that
+            // record's: a valid frame with a stale reference is kept, unnamed.
+            let ucs_name = named
+                .as_ref()
+                .and_then(|h| rx.ucss.get(&h.trim().to_ascii_uppercase()))
+                .and_then(|n| ucs_names.named(n, *origin, *x, *y))
+                .map(|u| u.name.clone())
+                .unwrap_or_default();
+            let world = origin.len() <= 1e-12 && (*x - Vec3::new(1.0, 0.0, 0.0)).len() <= 1e-12 && (*y - Vec3::new(0.0, 1.0, 0.0)).len() <= 1e-12;
+            if !usable || (world && ucs_name.is_empty()) {
+                continue;
+            }
+            if let Some(l) = layout_at.get(name).and_then(|&i| d.layouts.get_mut(i)) {
+                l.ucs = Some(Ucs { name: ucs_name, origin: *origin, x_axis: *x, y_axis: *y });
+            }
+        }
+    }
+
     fn apply_table_styles(&self, d: &mut Drawing) {
-        // Table styles (named by their ACAD_TABLESTYLE dictionary entries).
+        // Table styles (named by their ACAD_TABLESTYLE dictionary entries); a later style of a
+        // name replaces the first.
+        let mut by_name = ByName::new(&d.table_styles, |s| &s.name);
         for (h, tags) in &self.table_styles {
             let Some(name) = self.names.get(h).filter(|n| !n.is_empty()) else { continue };
             let st = crate::dxf_table::read_table_style(name, tags);
-            match d.table_styles.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) {
-                Some(x) => *x = st,
-                None => d.table_styles.push(st),
-            }
+            by_name.put(&mut d.table_styles, name, st);
         }
     }
 
@@ -182,10 +236,7 @@ impl Objects {
             // style's, so every cell style height applies as it is.
             let height = {
                 let style = name.as_deref().unwrap_or("Standard");
-                d.table_styles
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(style))
-                    .map_or(cadcraft_doc::TableStyle::default().text_height, |s| s.text_height)
+                d.table_styles.by_name(style).map_or(cadcraft_doc::TableStyle::default().text_height, |s| s.text_height)
             };
             let _ = d.modify_entity(*h, |e| {
                 if let EntityKind::Table(t) = &mut e.kind {
@@ -199,7 +250,9 @@ impl Objects {
     }
 
     fn apply_mleader_styles(&self, d: &mut Drawing, rx: &Rx) {
-        // Multileader styles (named by their ACAD_MLEADERSTYLE dictionary entries).
+        // Multileader styles (named by their ACAD_MLEADERSTYLE dictionary entries); a later style
+        // of a name replaces the first.
+        let mut by_name = ByName::new(&d.mleader_styles, |s| &s.name);
         for (h, tags) in &self.mleader_styles {
             let Some(name) = self.names.get(h).filter(|n| !n.is_empty()) else { continue };
             let t = T(tags);
@@ -215,10 +268,7 @@ impl Objects {
                 text_style: text_style.unwrap_or(def.text_style),
                 annotative: t.i(296).unwrap_or(0) != 0,
             };
-            match d.mleader_styles.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) {
-                Some(x) => *x = st,
-                None => d.mleader_styles.push(st),
-            }
+            by_name.put(&mut d.mleader_styles, name, st);
         }
     }
 
@@ -260,6 +310,7 @@ impl Objects {
         if let Some(style) = self.xrecord_text(crate::dxf_ext::MLEADER_STYLE_KEY).filter(|s| !s.trim().is_empty()) {
             d.header.set_str("CMLEADERSTYLE", &style);
         }
+        self.apply_ucs_name(d);
         self.apply_table_styles(d);
         self.apply_table_style_fixes(d, rx);
         // Parametric constraints and parameters.
@@ -295,11 +346,13 @@ impl Objects {
         }
         self.apply_mleader_styles(d, rx);
         crate::dxf_mleader::apply(d, &rx.mleader_fix, &self.names);
+        let layout_at = super::document::layout_positions(d);
         for (name, view) in &self.layout_views {
-            if let Some(l) = d.layouts.iter_mut().find(|l| l.name == *name) {
+            if let Some(l) = layout_at.get(name).and_then(|&i| d.layouts.get_mut(i)) {
                 l.view = Some(*view);
             }
         }
+        self.apply_layout_ucss(d, rx);
         self.apply_groups(d);
         // Standard associativity, for dimensions without CADCraft's exact links.
         for tags in &self.dimassocs {
@@ -367,6 +420,8 @@ pub(super) fn page_setup(t: &T, tags: &[Tag]) -> PageSetup {
     // Plot layout flags: 2 display plot styles, 4 centred, 16 standard scale (75 = 0: scaled
     // to fit), 128 lineweights.
     if let Some(flags) = t.i(70) {
+        // Kept to be written back (a 16-bit group: only those bits).
+        p.file_plot_flags = Some(flags & 0xFFFF);
         p.show_plot_styles = flags & 2 != 0;
         p.center = flags & 4 != 0;
         p.lineweights = flags & 128 != 0;
@@ -378,10 +433,18 @@ pub(super) fn page_setup(t: &T, tags: &[Tag]) -> PageSetup {
     if let Some(s) = pos(ratio).or_else(|| pos(t.f(147))) {
         p.scale = s;
     }
+    // A standard scale (flag 16, group 75 above 0: 0 is scaled to fit, the DXF Reference lists
+    // 1 to 32), kept with the scale it stands for so a save can tell it was not changed.
+    if t.i(70).is_some_and(|f| f & 16 != 0)
+        && let Some(code) = t.i(75).filter(|c| (1..=32).contains(c))
+    {
+        p.file_standard_scale = Some((code, p.scale));
+    }
     p.plot_area = match t.i(74) {
         Some(0) => "display",
         Some(1) => "extents",
         Some(2) => "limits",
+        Some(3) => "view",
         Some(4) => "window",
         _ => "layout",
     }
@@ -392,6 +455,9 @@ pub(super) fn page_setup(t: &T, tags: &[Tag]) -> PageSetup {
     // 0,0 is what a page without one writes, so it reads back as none.
     p.image_origin =
         t.f(148).zip(t.f(149)).map(|(x, y)| Vec2::new(x, y)).filter(|o| o.is_finite() && o.x.abs() < 1e12 && o.y.abs() < 1e12 && *o != Vec2::ZERO);
+    if let Some(start) = t.0.iter().position(|tag| tag.code == 100 && tag.str() == "AcDbPlotSettings") {
+        p.file_plot_settings = Some(Box::new(cadcraft_doc::FilePlotSettings { tags: t.0[start + 1..].to_vec(), page: p.clone() }));
+    }
     p
 }
 
