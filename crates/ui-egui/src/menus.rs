@@ -596,11 +596,6 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
             app.ui.dialog = Some(id.trim_start_matches("ui.dialog.").to_string());
             Ok(Value::Null)
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        "ui.updates.check" => {
-            crate::updates_ui::check_now(app);
-            Ok(Value::Null)
-        }
         "ui.dialog.close" => {
             app.ui.dialog = None;
             Ok(Value::Null)

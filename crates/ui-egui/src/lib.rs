@@ -8,15 +8,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-/// CADCraft as craft-update knows it, with its 128 px icon and accent colour: the update
-/// prompt shows both, and an AppImage's menu entry gets the icon.
-#[cfg(not(target_arch = "wasm32"))]
-pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.cadcraft.png")),
-    accent: Some([0x3e, 0xa6, 0xe8]),
-    ..craft_update::suite::CADCRAFT
-};
-
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod aliasdlg;
@@ -78,8 +69,6 @@ pub mod save_loss;
 pub mod shortcut_menus;
 pub mod theme;
 pub mod title_bar;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod updates_ui;
 pub mod viewcube;
 pub mod vpscale;
 pub mod wblock;
@@ -442,9 +431,6 @@ pub struct CadApp {
     pub wblock: wblock::State,
     /// A file dialog shown with [`Services::start_pick`]: its answer, and what to do with it.
     pending_pick: Option<PendingPick>,
-    /// The startup update check and its prompt (desktop; [`updates_ui`]).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub updates_rt: updates_ui::Runtime,
 }
 
 impl CadApp {
@@ -521,8 +507,6 @@ impl CadApp {
             attedit: attedit::State::default(),
             bedit: bedit::State::default(),
             wblock: wblock::State::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            updates_rt: updates_ui::Runtime::default(),
             pending_pick: None,
         }
     }
@@ -1197,8 +1181,6 @@ impl CadApp {
         }
         // Time-based and idempotent by its own deadline; keeps autosave alive while hidden.
         self.autosave_tick(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        updates_ui::tick(self, ctx);
         if !self.synthetic.is_empty() || self.synthetic_injected {
             request_paint_while_hidden(ctx);
         }
@@ -1420,8 +1402,6 @@ impl CadApp {
                 ui.ctx().memory_mut(|m| m.request_focus(framework::drawing_id()));
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        updates_ui::show(self, ui.ctx());
         dialogs::show(self, ui.ctx());
         palettes::patterns::prompt_picker(self, ui.ctx());
         closing::prompt(self, ui.ctx());
@@ -2002,5 +1982,15 @@ mod tests {
         assert_eq!(a.ui.shortcuts.get("line").map(String::as_str), Some("Ctrl+Shift+L"), "the reset lost a user shortcut");
         assert_eq!(a.ui.last_lisp_dir.as_deref(), Some("lisp-folder"));
         assert_eq!(a.ui.last_pgp_dir.as_deref(), Some("pgp-folder"));
+    }
+}
+
+#[cfg(test)]
+mod no_updater_tests {
+    #[test]
+    fn centrally_managed_updates_api_is_absent() {
+        let mut app = crate::CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        assert!(crate::menus::run_ui_command(&mut app, "ui.updates.check", &serde_json::json!({})).is_none());
+        assert!(!crate::menus::is_ui_command("ui.updates.check"));
     }
 }

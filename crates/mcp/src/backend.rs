@@ -1,7 +1,7 @@
 //! Where MCP tool calls end up: a control-channel method call.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -156,23 +156,16 @@ impl Remote {
     fn reconnect(&mut self) -> std::io::Result<()> {
         self.conn = None;
         self.authed = false;
-        let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
-        for sa in self.addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&sa, Duration::from_millis(800)) {
-                Ok(s) => {
-                    s.set_nodelay(true).ok();
-                    s.set_read_timeout(Some(REPLY_WAIT)).ok();
-                    let read = s.try_clone()?;
-                    self.conn = Some((BufReader::new(read), s));
-                    if let Some(token) = self.handshake.clone() {
-                        return self.sign_in(&token).inspect_err(|_| self.conn = None);
-                    }
-                    return Ok(());
-                }
-                Err(e) => last = e,
-            }
+        let sa = offline_control_addr(&self.addr)?;
+        let s = TcpStream::connect_timeout(&sa, Duration::from_millis(800))?;
+        s.set_nodelay(true).ok();
+        s.set_read_timeout(Some(REPLY_WAIT)).ok();
+        let read = s.try_clone()?;
+        self.conn = Some((BufReader::new(read), s));
+        if let Some(token) = self.handshake.clone() {
+            return self.sign_in(&token).inspect_err(|_| self.conn = None);
         }
-        Err(last)
+        Ok(())
     }
     /// The challenge handshake of the agent server (`craft_automation::security`) on the new
     /// connection: send a nonce, check the app's proof that it holds the token, then send this
@@ -1056,5 +1049,34 @@ mod tests {
         assert_eq!(got, Ok(json!("engine.execute")));
         let methods: Vec<(usize, &str)> = seen.iter().map(|(c, m, _)| (*c, m.as_str())).collect();
         assert_eq!(methods, [(0, "ping"), (0, "engine.execute")]);
+    }
+}
+
+/// Personal offline policy: accept loopback literals and localhost, without DNS.
+fn offline_control_addr(addr: &str) -> std::io::Result<std::net::SocketAddr> {
+    let parsed = if let Some((host, port)) = addr.rsplit_once(':') {
+        if host.eq_ignore_ascii_case("localhost") {
+            port.parse::<u16>().ok().map(|p| std::net::SocketAddr::from(([127, 0, 0, 1], p)))
+        } else {
+            addr.parse::<std::net::SocketAddr>().ok()
+        }
+    } else {
+        None
+    };
+    parsed.filter(|sa| sa.ip().to_canonical().is_loopback()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Offline build: control connections are restricted to localhost; DNS is disabled")
+    })
+}
+
+#[cfg(test)]
+mod personal_offline_control_tests {
+    #[test]
+    fn offline_control_rejects_remote_addresses_before_dns() {
+        for addr in ["example.invalid:123", "192.0.2.1:123", "[2001:db8::1]:123", "localhost.evil:123"] {
+            assert_eq!(super::offline_control_addr(addr).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        for addr in ["127.0.0.1:123", "localhost:123", "[::1]:123"] {
+            assert!(super::offline_control_addr(addr).unwrap().ip().is_loopback());
+        }
     }
 }

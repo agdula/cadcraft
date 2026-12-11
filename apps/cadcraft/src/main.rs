@@ -785,9 +785,6 @@ fn main() -> eframe::Result {
             if let Some(dir) = &vars.config_dir {
                 app.enable_autosave(&dir.join("autosave"));
                 // A nightly build is updated by the Launcher, never by the app's own update check.
-                if !is_nightly() {
-                    app.enable_update_check();
-                }
                 // Startup LISP (acad.lsp, acaddoc.lsp) is read from `<settings>/support`; the
                 // folder is made so it is there to put them in.
                 let support = dir.join("support");
